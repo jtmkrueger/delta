@@ -69,6 +69,7 @@ impl WrapConfig {
         &self,
         max_line_length: usize,
         available_terminal_width: usize,
+        side_by_side: bool,
     ) -> usize {
         match self.max_lines {
             1 => max_line_length,
@@ -78,12 +79,16 @@ impl WrapConfig {
             // normal `git diff`, but might not be with ANSI heavy input.
             0 => 0,
             wrap_max_lines => {
-                let single_pane_width = available_terminal_width / 2;
+                let effective_width = if side_by_side {
+                    available_terminal_width / 2
+                } else {
+                    available_terminal_width
+                };
                 let add_25_percent_or_term_width =
-                    |x| x + std::cmp::max((x * 250) / 1000, single_pane_width);
+                    |x| x + std::cmp::max((x * 250) / 1000, effective_width);
                 std::cmp::max(
                     max_line_length,
-                    add_25_percent_or_term_width(single_pane_width * wrap_max_lines),
+                    add_25_percent_or_term_width(effective_width * wrap_max_lines),
                 )
             }
         }
@@ -575,11 +580,70 @@ pub fn wrap_minusplus_block<'c: 'a, 'a>(
     )
 }
 
+/// Wrap a single line's syntax and diff style sections if it exceeds `line_width`.
+/// Returns expanded states, syntax sections, and diff sections. The `wrapped_state`
+/// is used for continuation lines (e.g. `State::HunkZeroWrapped`).
+#[allow(clippy::type_complexity)]
+pub fn wrap_single_line<'c: 'a, 'a>(
+    config: &'c Config,
+    line: &str,
+    mut states: Vec<State>,
+    syntax_style_sections: Vec<LineSections<'a, SyntectStyle>>,
+    diff_style_sections: Vec<LineSections<'a, Style>>,
+    line_width: usize,
+    diff_fill_style: &Style,
+    wrapped_state: State,
+) -> (
+    Vec<State>,
+    Vec<LineSections<'a, SyntectStyle>>,
+    Vec<LineSections<'a, Style>>,
+) {
+    if !line_is_too_long(line, line_width) {
+        return (states, syntax_style_sections, diff_style_sections);
+    }
+
+    let syntax_style = wrap_line(
+        config,
+        syntax_style_sections.into_iter().flatten(),
+        line_width,
+        &SyntectStyle::default(),
+        &Some(config.wrap_config.inline_hint_syntect_style),
+    );
+
+    // TODO: Why is the background color set to white when
+    // ansi_term_style.background is None?
+    let inline_hint_style = if config
+        .inline_hint_style
+        .ansi_term_style
+        .background
+        .is_some()
+    {
+        Some(config.inline_hint_style)
+    } else {
+        None
+    };
+    let diff_style = wrap_line(
+        config,
+        diff_style_sections.into_iter().flatten(),
+        line_width,
+        // To actually highlight inline hint characters:
+        &Style {
+            is_syntax_highlighted: true,
+            ..*diff_fill_style
+        },
+        &inline_hint_style,
+    );
+
+    states.resize_with(syntax_style.len(), || wrapped_state.clone());
+
+    (states, syntax_style, diff_style)
+}
+
 #[allow(clippy::comparison_chain, clippy::type_complexity)]
 pub fn wrap_zero_block<'c: 'a, 'a>(
     config: &'c Config,
     line: &str,
-    mut states: Vec<State>,
+    states: Vec<State>,
     syntax_style_sections: Vec<LineSections<'a, SyntectStyle>>,
     diff_style_sections: Vec<LineSections<'a, Style>>,
     line_numbers_data: &Option<&mut line_numbers::LineNumbersData>,
@@ -605,47 +669,16 @@ pub fn wrap_zero_block<'c: 'a, 'a>(
     // If that changes the wrapping logic should be updated as well.
     debug_assert_eq!(diff_style_sections.len(), 1);
 
-    let should_wrap = line_is_too_long(line, line_width);
-
-    if should_wrap {
-        let syntax_style = wrap_line(
-            config,
-            syntax_style_sections.into_iter().flatten(),
-            line_width,
-            &SyntectStyle::default(),
-            &Some(config.wrap_config.inline_hint_syntect_style),
-        );
-
-        // TODO: Why is the background color set to white when
-        // ansi_term_style.background is None?
-        let inline_hint_style = if config
-            .inline_hint_style
-            .ansi_term_style
-            .background
-            .is_some()
-        {
-            Some(config.inline_hint_style)
-        } else {
-            None
-        };
-        let diff_style = wrap_line(
-            config,
-            diff_style_sections.into_iter().flatten(),
-            line_width,
-            // To actually highlight inline hint characters:
-            &Style {
-                is_syntax_highlighted: true,
-                ..config.null_style
-            },
-            &inline_hint_style,
-        );
-
-        states.resize_with(syntax_style.len(), || State::HunkZeroWrapped);
-
-        (states, syntax_style, diff_style)
-    } else {
-        (states, syntax_style_sections, diff_style_sections)
-    }
+    wrap_single_line(
+        config,
+        line,
+        states,
+        syntax_style_sections,
+        diff_style_sections,
+        line_width,
+        &config.null_style,
+        State::HunkZeroWrapped,
+    )
 }
 
 #[cfg(test)]
@@ -1205,5 +1238,130 @@ index 223ca50..e69de29 100644
                     │    │                              │    │3.........4.........5........>"#,
                 );
         }
+    }
+
+    #[test]
+    fn test_wrap_unified_long_line_wraps() {
+        // In unified mode with --wrap, a long line should produce multiple output lines.
+        // Width is 40, so a line longer than 40 chars should wrap.
+        let input = "\
+--- a
++++ b
+@@ -1,1 +1,1 @@
+-.........1.........2.........3.........4.........5
++.........1.........2.........3.........4.........5
+";
+
+        let t = DeltaTest::with_args(&default_wrap_cfg_plus(&[
+            "--wrap",
+            "--width",
+            "40",
+            "--line-fill-method",
+            "spaces",
+        ]))
+        .set_config(|cfg| cfg.truncation_symbol = ">".into())
+        .with_input(input);
+
+        // The minus line and plus line should each produce more than 1 output line
+        // after the header (7 lines). Without wrapping, we'd have 2 lines (1 minus, 1 plus).
+        // With wrapping, long lines should produce additional continuation lines.
+        let body: Vec<&str> = t.output.lines().skip(crate::config::HEADER_LEN).collect();
+        assert!(
+            body.len() > 2,
+            "Expected wrapped output to have more than 2 lines, got {}: {:?}",
+            body.len(),
+            body
+        );
+    }
+
+    #[test]
+    fn test_wrap_unified_short_line_no_wrap() {
+        // Short lines should not be affected by --wrap.
+        let input = "\
+--- a
++++ b
+@@ -1,1 +1,1 @@
+-short
++short
+";
+
+        let t = DeltaTest::with_args(&default_wrap_cfg_plus(&[
+            "--wrap",
+            "--width",
+            "40",
+            "--line-fill-method",
+            "spaces",
+        ]))
+        .with_input(input);
+
+        // Short lines: exactly 2 body lines (1 minus, 1 plus)
+        let body: Vec<&str> = t.output.lines().skip(crate::config::HEADER_LEN).collect();
+        assert_eq!(
+            body.len(),
+            2,
+            "Expected 2 lines for short input, got {}: {:?}",
+            body.len(),
+            body
+        );
+    }
+
+    #[test]
+    fn test_wrap_unified_zero_line_wraps() {
+        // Context (zero) lines should also wrap in unified mode with --wrap.
+        let input = "\
+--- a
++++ b
+@@ -1,3 +1,3 @@
+ .........1.........2.........3.........4.........5
+-a = 1
++a = 2
+";
+
+        let t = DeltaTest::with_args(&default_wrap_cfg_plus(&[
+            "--wrap",
+            "--width",
+            "40",
+            "--line-fill-method",
+            "spaces",
+        ]))
+        .set_config(|cfg| cfg.truncation_symbol = ">".into())
+        .with_input(input);
+
+        // The context line is long and should wrap. Plus the minus and plus lines (short).
+        // So body should be > 3 lines.
+        let body: Vec<&str> = t.output.lines().skip(crate::config::HEADER_LEN).collect();
+        assert!(
+            body.len() > 3,
+            "Expected wrapped zero line to produce more than 3 output lines, got {}: {:?}",
+            body.len(),
+            body
+        );
+    }
+
+    #[test]
+    fn test_wrap_unified_side_by_side_takes_priority() {
+        // When both --wrap and --side-by-side are given, side-by-side should take priority.
+        let t = DeltaTest::with_args(&default_wrap_cfg_plus(&[
+            "--wrap",
+            "--side-by-side",
+            "--width",
+            "40",
+            "--line-fill-method",
+            "spaces",
+        ]))
+        .set_config(|cfg| cfg.truncation_symbol = ">".into())
+        .with_input(HUNK_MP_DIFF);
+
+        // Side-by-side output should have the pipe-separated panel format
+        let body: String = t
+            .output
+            .lines()
+            .skip(crate::config::HEADER_LEN)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            body.contains("│"),
+            "Expected side-by-side panel separators in output"
+        );
     }
 }

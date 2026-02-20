@@ -128,6 +128,7 @@ pub fn show_config(config: &config::Config, writer: &mut dyn Write) -> std::io::
     side-by-side                  = {side_by_side}
     syntax-theme                  = {syntax_theme}
     width                         = {width}
+    wrap                          = {wrap}
     tabs                          = {tab_width}
     word-diff-regex               = {tokenization_regex}",
         diff_stat_align_width = config.diff_stat_align_width,
@@ -159,6 +160,7 @@ pub fn show_config(config: &config::Config, writer: &mut dyn Write) -> std::io::
             cli::Width::Fixed(width) => width.to_string(),
             cli::Width::Variable => "variable".to_string(),
         },
+        wrap = config.wrap,
         tab_width = config.tab_cfg.width(),
         tokenization_regex = format_option_value(config.tokenization_regex.to_string()),
     )?;

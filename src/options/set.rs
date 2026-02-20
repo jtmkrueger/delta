@@ -214,6 +214,7 @@ pub fn set_options(
             show_colors,
             show_themes,
             side_by_side,
+            wrap,
             wrap_max_lines,
             wrap_right_prefix_symbol,
             wrap_right_percent,
@@ -247,6 +248,7 @@ pub fn set_options(
     // See #274.
     if opt.color_only {
         opt.side_by_side = false;
+        opt.wrap = false;
         opt.file_decoration_style = "none".to_string();
         opt.commit_decoration_style = "none".to_string();
         opt.hunk_header_decoration_style = "none".to_string();

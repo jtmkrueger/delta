@@ -920,6 +920,10 @@ pub struct Opt {
     /// --max-line-distance=1.0 (this is more similar to `git --word-diff`).
     pub tokenization_regex: String,
 
+    #[arg(long = "wrap")]
+    /// Wrap long lines. By default, wrapping only occurs in side-by-side mode.
+    pub wrap: bool,
+
     #[arg(long = "wrap-left-symbol", default_value = "↵", value_name = "STRING")]
     /// End-of-line wrapped content symbol (left-aligned).
     ///

@@ -8,6 +8,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::Style as SyntectStyle;
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
+use crate::cli;
 use crate::config::{self, delta_unreachable, Config};
 use crate::delta::{DiffType, InMergeConflict, MergeParents, State};
 use crate::features::hyperlinks;
@@ -18,6 +19,7 @@ use crate::handlers::merge_conflict;
 use crate::minusplus::*;
 use crate::paint::superimpose_style_sections::superimpose_style_sections;
 use crate::style::Style;
+use crate::wrapping::wrap_single_line;
 use crate::{ansi, style};
 use crate::{edits, utils, utils::tabs};
 
@@ -193,6 +195,18 @@ impl<'p> Painter<'p> {
                 &mut self.line_numbers_data.as_mut(),
                 painted_prefix(state, self.config),
                 BgShouldFill::With(BgFillMethod::Spaces),
+            );
+        } else if self.config.wrap {
+            paint_lines_unified_with_wrapping(
+                lines,
+                &syntax_style_sections,
+                diff_style_sections.as_slice(),
+                &[false],
+                &mut self.output_buffer,
+                self.config,
+                &mut self.line_numbers_data.as_mut(),
+                None,
+                BgShouldFill::default(),
             );
         } else {
             Painter::paint_lines(
@@ -603,6 +617,153 @@ pub fn prepare_raw_line(raw_line: &str, prefix_length: usize, config: &config::C
     ansi::ansi_preserving_slice(&line, prefix_length)
 }
 
+/// Compute the effective line width for wrapping in unified diff mode.
+fn unified_line_width(
+    config: &config::Config,
+    line_numbers_data: &Option<&mut line_numbers::LineNumbersData>,
+) -> usize {
+    let total_width = match config.decorations_width {
+        cli::Width::Fixed(w) => w,
+        cli::Width::Variable => config.available_terminal_width,
+    };
+    let line_numbers_width = if let Some(data) = line_numbers_data {
+        let widths = data.formatted_width();
+        // In unified mode, both left and right line number formats are printed
+        widths[Minus] + widths[Plus]
+    } else {
+        0
+    };
+    // Subtract prefix width even though continuation lines don't get a prefix.
+    // This is consistent with side-by-side mode which uses a fixed panel width.
+    let prefix_width = config.keep_plus_minus_markers as usize;
+    total_width
+        .saturating_sub(line_numbers_width)
+        .saturating_sub(prefix_width)
+}
+
+/// Paint lines with wrapping support for unified diff mode.
+/// For lines that fit within the line width, delegates to `Painter::paint_lines`.
+/// For lines that are too long, wraps via `wrap_single_line` and paints each
+/// sub-line individually, using wrapped states for continuation lines.
+#[allow(clippy::too_many_arguments)]
+fn paint_lines_unified_with_wrapping<'a>(
+    lines: &'a [(String, State)],
+    syntax_style_sections: &[LineSections<'a, SyntectStyle>],
+    diff_style_sections: &[LineSections<'a, Style>],
+    lines_have_homolog: &[bool],
+    output_buffer: &mut String,
+    config: &config::Config,
+    line_numbers_data: &mut Option<&mut line_numbers::LineNumbersData>,
+    empty_line_style: Option<Style>,
+    background_color_extends_to_terminal_width: BgShouldFill,
+) {
+    let line_width = unified_line_width(config, line_numbers_data);
+
+    for (i, (((line_and_state, syntax_sections), diff_sections), &line_has_homolog)) in lines
+        .iter()
+        .zip_eq(syntax_style_sections)
+        .zip_eq(diff_style_sections)
+        .zip_eq(lines_have_homolog)
+        .enumerate()
+    {
+        let (line, state) = line_and_state;
+
+        let fill_style = match state {
+            State::HunkMinus(_, _) | State::HunkMinusWrapped => config.minus_style,
+            State::HunkPlus(_, _) | State::HunkPlusWrapped => config.plus_style,
+            State::HunkZero(_, _) | State::HunkZeroWrapped => config.zero_style,
+            _ => config.null_style,
+        };
+        let wrapped_state = match state {
+            State::HunkMinus(_, _) => State::HunkMinusWrapped,
+            State::HunkPlus(_, _) => State::HunkPlusWrapped,
+            State::HunkZero(_, _) => State::HunkZeroWrapped,
+            _ => state.clone(),
+        };
+
+        let (wrapped_states, wrapped_syntax, wrapped_diff) = wrap_single_line(
+            config,
+            line,
+            vec![state.clone()],
+            vec![syntax_sections.to_vec()],
+            vec![diff_sections.to_vec()],
+            line_width,
+            &fill_style,
+            wrapped_state,
+        );
+
+        if wrapped_states.len() == 1 {
+            // Line fits: delegate to the standard paint path for this single line.
+            Painter::paint_lines(
+                std::slice::from_ref(line_and_state),
+                &syntax_style_sections[i..i + 1],
+                &diff_style_sections[i..i + 1],
+                &lines_have_homolog[i..i + 1],
+                output_buffer,
+                config,
+                line_numbers_data,
+                empty_line_style,
+                background_color_extends_to_terminal_width,
+            );
+            continue;
+        }
+
+        for (j, ((sub_state, syn_sub), diff_sub)) in wrapped_states
+            .iter()
+            .zip(wrapped_syntax.iter())
+            .zip(wrapped_diff.iter())
+            .enumerate()
+        {
+            let (mut painted_line, line_is_empty) = Painter::paint_line(
+                syn_sub,
+                diff_sub,
+                sub_state,
+                line_numbers_data,
+                None,
+                painted_prefix(sub_state.clone(), config),
+                config,
+            );
+            let (bg_fill_mode, bg_fill_style) =
+                Painter::get_should_right_fill_background_color_and_fill_style(
+                    diff_sub,
+                    Some(line_has_homolog),
+                    &sub_state,
+                    background_color_extends_to_terminal_width,
+                    config,
+                );
+
+            if let Some(BgFillMethod::TryAnsiSequence) = bg_fill_mode {
+                Painter::right_fill_background_color(&mut painted_line, bg_fill_style);
+            } else if let Some(BgFillMethod::Spaces) = bg_fill_mode {
+                let text_width = ansi::measure_text_width(&painted_line);
+                painted_line.push_str(
+                    #[allow(clippy::unnecessary_to_owned)]
+                    &bg_fill_style
+                        .paint(
+                            " ".repeat(
+                                config
+                                    .available_terminal_width
+                                    .saturating_sub(text_width),
+                            ),
+                        )
+                        .to_string(),
+                );
+            } else if line_is_empty && j == 0 {
+                if let Some(empty_line_style) = empty_line_style {
+                    Painter::mark_empty_line(
+                        &empty_line_style,
+                        &mut painted_line,
+                        if config.line_numbers { Some(" ") } else { None },
+                    );
+                }
+            };
+
+            output_buffer.push_str(&painted_line);
+            output_buffer.push('\n');
+        }
+    }
+}
+
 pub fn paint_minus_and_plus_lines(
     lines: MinusPlus<&Vec<(String, State)>>,
     line_numbers_data: &mut Option<LineNumbersData>,
@@ -651,6 +812,34 @@ pub fn paint_minus_and_plus_lines(
             output_buffer,
             config,
         )
+    } else if config.wrap {
+        // Unified diff mode with wrapping:
+        if !lines[Minus].is_empty() {
+            paint_lines_unified_with_wrapping(
+                lines[Minus],
+                &syntax_style_sections[Minus],
+                &diff_style_sections[Minus],
+                &lines_have_homolog[Minus],
+                output_buffer,
+                config,
+                &mut line_numbers_data.as_mut(),
+                Some(config.minus_empty_line_marker_style),
+                BgShouldFill::default(),
+            );
+        }
+        if !lines[Plus].is_empty() {
+            paint_lines_unified_with_wrapping(
+                lines[Plus],
+                &syntax_style_sections[Plus],
+                &diff_style_sections[Plus],
+                &lines_have_homolog[Plus],
+                output_buffer,
+                config,
+                &mut line_numbers_data.as_mut(),
+                Some(config.plus_empty_line_marker_style),
+                BgShouldFill::default(),
+            );
+        }
     } else {
         // Unified diff mode:
         if !lines[Minus].is_empty() {
